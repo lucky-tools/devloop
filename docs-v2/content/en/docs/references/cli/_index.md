@@ -1518,6 +1518,12 @@ Examples:
   # Pull from a local HTTP registry
   devloop pull localhost:5000/app:latest --insecure
 
+  # Pull to an explicit tarball path
+  devloop pull localhost:5000/app:latest app.tar
+
+  # Pull into a directory
+  devloop pull localhost:5000/app:latest ./images/
+
   # Pull with credentials and a custom output path
   devloop pull localhost:5000/app:latest -o app.tar --username admin --password secret
 

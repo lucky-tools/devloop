@@ -20,6 +20,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -40,7 +43,14 @@ var (
 func NewCmdPull() *cobra.Command {
 	return NewCmd("pull").
 		WithDescription("Pull an image from a registry and save it as a tarball").
+		WithLongDescription("Pull an image from a registry and save it as a tarball.\n\n"+
+			"The destination can be given either with the --output flag or as an optional second\n"+
+			"positional argument, but not both. If the destination is a directory (an existing\n"+
+			"directory or a path ending with a separator), the tarball is written there using a\n"+
+			"file name derived from the image reference.").
 		WithExample("Pull from a local HTTP registry", "pull localhost:5000/app:latest --insecure").
+		WithExample("Pull to an explicit tarball path", "pull localhost:5000/app:latest app.tar").
+		WithExample("Pull into a directory", "pull localhost:5000/app:latest ./images/").
 		WithExample("Pull with credentials and a custom output path", "pull localhost:5000/app:latest -o app.tar --username admin --password secret").
 		WithFlagAdder(func(f *pflag.FlagSet) {
 			f.StringVarP(&opts.GlobalConfig, "config", "c", "", "File for global configurations (defaults to $HOME/.devloop/config)")
@@ -51,19 +61,58 @@ func NewCmdPull() *cobra.Command {
 			{Value: &pullUsernameFlag, Name: "username", DefValue: "", Usage: "Registry username for basic authentication"},
 			{Value: &pullPasswordFlag, Name: "password", DefValue: "", Usage: "Registry password for basic authentication"},
 		}).
-		ExactArgs(1, doPull)
+		WithArgs(cobra.RangeArgs(1, 2), doPull)
+}
+
+func resolvePullOutputPath(identifier, flagOutput, positionalOutput string) (string, error) {
+	if flagOutput != "" && positionalOutput != "" {
+		return "", fmt.Errorf("output path given both as positional argument %q and --output flag %q, use only one", positionalOutput, flagOutput)
+	}
+
+	dest := flagOutput
+	if dest == "" {
+		dest = positionalOutput
+	}
+	if dest == "" {
+		return docker.PullOutputPath(identifier)
+	}
+
+	if isDirTarget(dest) {
+		defaultName, err := docker.PullOutputPath(identifier)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(dest, filepath.Base(defaultName)), nil
+	}
+	return dest, nil
+}
+
+func isDirTarget(path string) bool {
+	if strings.HasSuffix(path, "/") || strings.HasSuffix(path, "\\") {
+		return true
+	}
+	if fi, err := os.Stat(path); err == nil {
+		return fi.IsDir()
+	}
+	return false
 }
 
 func doPull(ctx context.Context, out io.Writer, args []string) error {
 	identifier := args[0]
+	positionalOutput := ""
+	if len(args) > 1 {
+		positionalOutput = args[1]
+	}
 
-	outputPath := pullOutputFlag
-	if outputPath == "" {
-		path, err := docker.PullOutputPath(identifier)
-		if err != nil {
-			return err
+	outputPath, err := resolvePullOutputPath(identifier, pullOutputFlag, positionalOutput)
+	if err != nil {
+		return err
+	}
+
+	if dir := filepath.Dir(outputPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("creating output directory %q: %w", dir, err)
 		}
-		outputPath = path
 	}
 
 	insecureRegistries := map[string]bool{}
