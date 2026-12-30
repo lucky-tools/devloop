@@ -26,8 +26,8 @@ import (
 	"sync"
 
 	"github.com/google/go-containerregistry/pkg/name"
+	"go.yaml.in/yaml/v4"
 	"golang.org/x/sync/errgroup"
-	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/labels"
 
 	"github.com/google/ko/pkg/build"
@@ -69,8 +69,10 @@ func gobuildOptions(bo *options.BuildOptions) ([]build.Option, error) {
 			envPlatform = path.Join(goos, goarch)
 		}
 
-		// Use GOARM for variant if it's set and GOARCH is arm.
-		if strings.Contains(goarch, "arm") && goarm != "" {
+		// Use GOARM for variant if it's set and GOARCH is arm. GOARM does not
+		// apply to arm64, so GOARCH=arm64 with a stray GOARM must not turn
+		// into a linux/arm64/v7 platform that no arm64 image provides.
+		if goarch == "arm" && goarm != "" {
 			envPlatform = path.Join(envPlatform, "v"+goarm)
 		}
 
@@ -97,6 +99,9 @@ func gobuildOptions(bo *options.BuildOptions) ([]build.Option, error) {
 	}
 	if kodataCreationTime != nil {
 		opts = append(opts, build.WithKoDataCreationTime(*kodataCreationTime))
+	}
+	if len(bo.Ldflags) > 0 {
+		opts = append(opts, build.WithLdflags(bo.Ldflags))
 	}
 	if bo.DisableOptimizations {
 		opts = append(opts, build.WithDisabledOptimizations())
@@ -340,6 +345,7 @@ func ResolveFilesToWriter(
 	errs, ctx := errgroup.WithContext(ctx)
 
 	var futures []resolvedFuture
+	var writeErr error
 	for {
 		// Each iteration, if there is anything in the list of futures,
 		// listen to it in addition to the file enumerating channel.
@@ -397,19 +403,22 @@ func ResolveFilesToWriter(
 			// We listen to the futures in order to be respectful of
 			// the kubectl apply ordering, which matters!
 			futures = futures[1:]
-			if ok {
+			if ok && writeErr == nil {
 				// Write the next body and a trailing delimiter.
 				// We write the delimiter LAST so that when streamed to
 				// kubectl it knows that the resource is complete and may
 				// be applied.
-				out.Write(append(b, []byte("\n---\n")...))
+				_, writeErr = out.Write(append(b, []byte("\n---\n")...))
 			}
 		}
 	}
 
 	// Make sure we exit with an error.
 	// See https://github.com/ko-build/ko/issues/84
-	return errs.Wait()
+	if err := errs.Wait(); err != nil {
+		return err
+	}
+	return writeErr
 }
 
 func resolveFile(
@@ -441,7 +450,7 @@ func resolveFile(
 
 	// The loop is to support multi-document yaml files.
 	// This is handled by using a yaml.Decoder and reading objects until io.EOF, see:
-	// https://godoc.org/gopkg.in/yaml.v3#Decoder.Decode
+	// https://godoc.org/go.yaml.in/yaml/v4#Decoder.Decode
 	decoder := yaml.NewDecoder(bytes.NewBuffer(b))
 	for {
 		var doc yaml.Node
@@ -467,6 +476,13 @@ func resolveFile(
 		return nil, fmt.Errorf("error resolving image references: %w", err)
 	}
 
+	// If the selector filtered out all documents, skip encoding entirely.
+	// Calling Close() on an encoder that never wrote anything causes
+	// go.yaml.in/yaml/v4 to return "yaml: expected STREAM-START".
+	if len(docNodes) == 0 {
+		return []byte{}, nil
+	}
+
 	buf := &bytes.Buffer{}
 	e := yaml.NewEncoder(buf)
 	e.SetIndent(2)
@@ -477,7 +493,9 @@ func resolveFile(
 			return nil, fmt.Errorf("failed to encode output: %w", err)
 		}
 	}
-	e.Close()
+	if err := e.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close yaml encoder: %w", err)
+	}
 
 	return buf.Bytes(), nil
 }
