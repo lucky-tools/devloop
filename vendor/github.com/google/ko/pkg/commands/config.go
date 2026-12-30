@@ -25,7 +25,6 @@ import (
 	"time"
 
 	ecr "github.com/awslabs/amazon-ecr-credential-helper/ecr-login"
-	"github.com/chrismellard/docker-credential-acr-env/pkg/credhelper"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/authn/github"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -33,6 +32,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/daemon"
 	"github.com/google/go-containerregistry/pkg/v1/google"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/osscontainertools/docker-credential-acr/pkg/credhelper"
 
 	"github.com/google/ko/pkg/build"
 	"github.com/google/ko/pkg/commands/options"
@@ -58,16 +58,14 @@ func getBaseImage(bo *options.BuildOptions) build.GetBase {
 		userAgent = bo.UserAgent
 	}
 
-	ropt := []remote.Option{
+	puller, err := remote.NewPuller(
 		remote.WithAuthFromKeychain(keychain),
 		remote.WithUserAgent(userAgent),
-	}
-	puller, err := remote.NewPuller(ropt...)
+	)
 	if err != nil {
 		// This can't really happen.
 		panic(err)
 	}
-	ropt = append(ropt, remote.Reuse(puller))
 
 	cache, err := newCache(puller)
 	if err != nil {
@@ -75,9 +73,7 @@ func getBaseImage(bo *options.BuildOptions) build.GetBase {
 	}
 
 	fetch := func(ctx context.Context, ref name.Reference) (build.Result, error) {
-		ropt = append(ropt, remote.WithContext(ctx))
-
-		desc, err := remote.Get(ref, ropt...)
+		desc, err := puller.Get(ctx, ref)
 		if err != nil {
 			return nil, err
 		}
@@ -112,7 +108,7 @@ func getBaseImage(bo *options.BuildOptions) build.GetBase {
 
 		// For ko.local, look in the daemon.
 		if ref.Context().RegistryStr() == publish.LocalDomain {
-			result, err = daemon.Image(ref)
+			result, err = daemon.Image(ref, daemon.WithContext(ctx))
 			if err != nil {
 				return nil, nil, fmt.Errorf("loading %s from daemon: %w", ref, err)
 			}
